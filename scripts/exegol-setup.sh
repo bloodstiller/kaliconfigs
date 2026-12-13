@@ -330,7 +330,8 @@ spin() {
         i=$(( i + 1 ))
         sleep 0.1
     done
-    wait "$cmd_pid"; local rc=$?
+    local rc=0
+    wait "$cmd_pid" || local rc=$?
     cat "$tmpout" >> "$LOG"
     if [ $rc -eq 0 ]; then
         printf "    ${GREEN}✔${RESET}  %-55s\n" "$label"
@@ -505,7 +506,7 @@ sudo -v
 
 (while true; do sudo -v; sleep 50; done) &
 SUDO_KEEPALIVE_PID=$!
-trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null; printf "\n${RED}  ✘  Script interrupted. Log: '"$LOG"'\n${RESET}"' EXIT INT TERM
+trap 'rc=$?; kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true; if (( rc != 0 )); then printf "\n%s ✘ Script failed (exit %d). Log: %s\n" "$RED" "$rc" "$LOG"; fi' EXIT
 
 export DEBIAN_FRONTEND=noninteractive
 echo "postfix postfix/main_mailer_type select No configuration" | sudo debconf-set-selections >/dev/null 2>&1
@@ -541,54 +542,57 @@ printf "  ${DIM}Log file: %s${RESET}\n\n" "$LOG"
 #    (emacs, ripgrep, fzf, age, syncthing, etc.) mirroring the non-pentest
 #    packages from kali setup.sh.
 # =============================================================================
-section "System Update & Host Packages" "📦"
-spin "apt update"   sudo apt-get update -qq
-spin "apt upgrade"  sudo apt-get upgrade -y -qq
-spin "install host packages" sudo apt-get install -y -qq \
-    age \
-    ca-certificates curl wget git unzip jq \
-    python3 python3-pip python3-venv pipx python3-argcomplete python3-yaml \
-    zsh tmux vim eza atuin bat ripgrep fd-find fzf libtool libtool-bin cmake \
-    keepassxc \
-    emacs \
-    btop \
-    gnupg \
-    openvpn \
-    bash-completion \
-    fonts-firacode \
-    flameshot syncthing \
-    libfuse2t64 \
-    hugo pandoc \
-    ansifilter \
-    alacritty \
-    luarocks libmagickwand-dev \
-    nodejs npm
+if [[ -z "$ONLY" || "$ONLY" == "system_packages" ]]; then
 
-# luarocks magick — required by image.nvim for inline image rendering in Kitty
-if ! sudo luarocks list 2>/dev/null | grep -q "^magick"; then
-    spin "luarocks install magick"  sudo luarocks install magick
-else
-    info "luarocks magick already installed — skipping"
+	section "System Update & Host Packages" "📦"
+	spin "apt update"   sudo apt-get update -qq
+	spin "apt upgrade"  sudo apt-get upgrade -y -qq
+	spin "install host packages" sudo apt-get install -y -qq \
+	    age \
+	    ca-certificates curl wget git unzip jq \
+	    python3 python3-pip python3-venv pipx python3-argcomplete python3-yaml \
+	    zsh tmux vim eza atuin bat ripgrep fd-find fzf libtool libtool-bin cmake \
+	    keepassxc \
+	    emacs \
+	    sshuttle \
+	    btop \
+	    gnupg \
+	    openvpn \
+	    bash-completion \
+	    fonts-firacode \
+	    flameshot syncthing \
+	    libfuse2t64 \
+	    hugo pandoc \
+	    ansifilter \
+	    alacritty \
+	    luarocks libmagickwand-dev \
+	    nodejs npm
+	
+	# luarocks magick — required by image.nvim for inline image rendering in Kitty
+	if ! sudo luarocks list 2>/dev/null | grep -q "^magick"; then
+	    spin "luarocks install magick"  sudo luarocks install magick
+	else
+	    info "luarocks magick already installed — skipping"
+	fi
+	
+	# fd is packaged as fd-find on Ubuntu; doom emacs expects 'fd' on PATH
+	if [ ! -e "$HOME/.local/bin/fd" ] && command -v fdfind >/dev/null 2>&1; then
+	    mkdir -p "$HOME/.local/bin"
+	    ln -s "$(command -v fdfind)" "$HOME/.local/bin/fd"
+	    ok "linked fd → fdfind"
+	fi
+	#spin "snap install obsidian" sudo snap install obsidian --classic
+	
+	# Neovim — snap gives the latest stable release
+	if ! command -v nvim >/dev/null 2>&1; then
+	    spin "snap install neovim"  sudo snap install nvim --classic
+	else
+	    info "nvim already installed — skipping"
+	fi
+	# Create workspace directories used by engagements and tools
+	mkdir -p "$HOME/Tools" "$HOME/Engagements"
+	ok "created ~/Tools and ~/Engagements"
 fi
-
-# fd is packaged as fd-find on Ubuntu; doom emacs expects 'fd' on PATH
-if [ ! -e "$HOME/.local/bin/fd" ] && command -v fdfind >/dev/null 2>&1; then
-    mkdir -p "$HOME/.local/bin"
-    ln -s "$(command -v fdfind)" "$HOME/.local/bin/fd"
-    ok "linked fd → fdfind"
-fi
-#spin "snap install obsidian" sudo snap install obsidian --classic
-
-# Neovim — snap gives the latest stable release
-if ! command -v nvim >/dev/null 2>&1; then
-    spin "snap install neovim"  sudo snap install nvim --classic
-else
-    info "nvim already installed — skipping"
-fi
-# Create workspace directories used by engagements and tools
-mkdir -p "$HOME/Tools" "$HOME/Engagements"
-ok "created ~/Tools and ~/Engagements"
-
 # =============================================================================
 # 2. OBSIDIAN — latest .deb from GitHub releases
 # =============================================================================
@@ -941,7 +945,7 @@ alias mp2sw='mitmproxy2swagger'
 
 # Burp Suite Pro — backgrounded so the shell stays usable.
 # Requires java-burp-setup.sh to have been run inside this container once.
-alias burp='nohup java -jar /opt/my-resources/bin/BurpSuitePro/burpsuite_pro.jar >/dev/null 2>&1 & disown'
+alias burp='nohup /usr/lib/jvm/java-21-openjdk/bin/java -jar /opt/my-resources/bin/BurpSuitePro/burpsuite.jar >/dev/null 2>&1 &'
 
 # ── from ~/.zshrc — container-safe subset only ─────────────────────────────
 # (host-only bits — oh-my-zsh sourcing, theme, compinit, HISTFILE, doom/dotfiles
@@ -1353,6 +1357,19 @@ EOF
         fi
 
         mark_done "burp_pro"
+    fi
+fi
+
+# Ensure Burp's embedded browser is owned by the host user.
+# Root-owned files can prevent the native installer from updating Chromium.
+BURP_BROWSER="$EXEGOL_RES/bin/BurpSuitePro/burpbrowser"
+
+if [ -d "$BURP_BROWSER" ]; then
+    if find "$BURP_BROWSER" ! -user "$(id -u)" -print -quit | grep -q .; then
+        spin "fix Burp embedded browser ownership" \
+            sudo chown -R "$(id -u):$(id -g)" "$BURP_BROWSER"
+    else
+        info "Burp embedded browser ownership already correct"
     fi
 fi
 
