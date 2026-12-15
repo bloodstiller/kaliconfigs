@@ -71,7 +71,7 @@ mark_done() { touch "$CHECKPOINT_DIR/$1"; log "CHECKPOINT: $1 complete"; }
 #    grep -oP 'mark_done "\K[^"]+' exegol-setup.sh | awk '!seen[$0]++'
 # ──────────────────────────────────────────────────────────────────────────────
 ALL_CHECKPOINTS=(
-    obsidian docker exegol dotfiles ohmyzsh doom dotfile_links
+    system_packages obsidian docker exegol dotfiles ohmyzsh doom dotfile_links
     myresources_scaffold myresources_configs myresources_pkgs load_user_setup
     wordlists burp_pro fonts ssh_secrets doom_sync vmware hacktricks_revshells
     nessus gcloud pyenv prowler claude_code sharpcollection ligolo_ng
@@ -119,10 +119,11 @@ if (( FORCE )); then
 fi
 
 if [[ -n "$ONLY" ]]; then
-    for cp in "${ALL_CHECKPOINTS[@]}"; do
-        [[ "$cp" == "$ONLY" ]] && continue
-        : > "$CHECKPOINT_DIR/$cp"
-    done
+    _real_is_done() { [ -f "$CHECKPOINT_DIR/$1" ]; }
+    is_done() {
+        [[ "$1" != "$ONLY" ]] && return 0
+        _real_is_done "$1"
+    }
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -331,7 +332,7 @@ spin() {
         sleep 0.1
     done
     local rc=0
-    wait "$cmd_pid" || local rc=$?
+    wait "$cmd_pid" || rc=$?
     cat "$tmpout" >> "$LOG"
     if [ $rc -eq 0 ]; then
         printf "    ${GREEN}✔${RESET}  %-55s\n" "$label"
@@ -542,9 +543,10 @@ printf "  ${DIM}Log file: %s${RESET}\n\n" "$LOG"
 #    (emacs, ripgrep, fzf, age, syncthing, etc.) mirroring the non-pentest
 #    packages from kali setup.sh.
 # =============================================================================
-if [[ -z "$ONLY" || "$ONLY" == "system_packages" ]]; then
-
-	section "System Update & Host Packages" "📦"
+if is_done "system_packages"; then
+    skip_section "System Update & Host Packages" "📦"
+else
+    section "System Update & Host Packages" "📦"
 	spin "apt update"   sudo apt-get update -qq
 	spin "apt upgrade"  sudo apt-get upgrade -y -qq
 	spin "install host packages" sudo apt-get install -y -qq \
@@ -592,6 +594,7 @@ if [[ -z "$ONLY" || "$ONLY" == "system_packages" ]]; then
 	# Create workspace directories used by engagements and tools
 	mkdir -p "$HOME/Tools" "$HOME/Engagements"
 	ok "created ~/Tools and ~/Engagements"
+	mark_done "system_packages"
 fi
 # =============================================================================
 # 2. OBSIDIAN — latest .deb from GitHub releases
@@ -943,9 +946,34 @@ alias unproxy='unset http_proxy https_proxy; echo "Proxy OFF"'
 # mitmproxy2swagger and goclone — installed by load_user_setup.sh on first container start
 alias mp2sw='mitmproxy2swagger'
 
-# Burp Suite Pro — backgrounded so the shell stays usable.
-# Requires java-burp-setup.sh to have been run inside this container once.
-alias burp='nohup /usr/lib/jvm/java-21-openjdk/bin/java -jar /opt/my-resources/bin/BurpSuitePro/burpsuite.jar >/dev/null 2>&1 &'
+# Burp Suite Pro — launched via Java 21 with runtime detection.
+# Java 21 path is recorded by load_user_setup.sh on first container start;
+# the function falls back to searching /usr/lib/jvm if that file is missing.
+burp() {
+    local java21=""
+    if [ -f /opt/my-resources/bin/.java21_home ]; then
+        java21="$(cat /opt/my-resources/bin/.java21_home)/bin/java"
+    fi
+    if [ -z "$java21" ] || [ ! -x "$java21" ]; then
+        local d
+        for d in /usr/lib/jvm/java-21-openjdk* /usr/lib/jvm/temurin-21* /usr/lib/jvm/jdk-21*; do
+            [ -x "$d/bin/java" ] && { java21="$d/bin/java"; break; }
+        done
+    fi
+    if [ -z "$java21" ] || [ ! -x "$java21" ]; then
+        echo "Error: Java 21 not found. Check load_user_setup.sh log or install Java 21." >&2
+        return 1
+    fi
+    local jar="/opt/my-resources/bin/BurpSuitePro/burpsuite.jar"
+    if [ ! -f "$jar" ]; then
+        echo "Error: Burp JAR not found at $jar" >&2
+        echo "Install Burp Pro into ~/.exegol/my-resources/bin/BurpSuitePro/ on the host." >&2
+        return 1
+    fi
+    nohup "$java21" -jar "$jar" "$@" >/dev/null 2>&1 &
+    disown
+    echo "Burp Suite Pro launched (PID $!)"
+}
 
 # ── from ~/.zshrc — container-safe subset only ─────────────────────────────
 # (host-only bits — oh-my-zsh sourcing, theme, compinit, HISTFILE, doom/dotfiles
@@ -1165,12 +1193,71 @@ else
     echo "[+] goclone already installed — skipping"
 fi
 
+# ── Burp Suite Pro — Java 21 detection/provisioning + prefs deployment ────────
+# Runs once per new container. Detects or provisions Java 21, deploys the
+# shared prefs.xml (synced by the host systemd unit), and writes the detected
+# JAVA21_HOME so the burp() shell function can find it.
+JAVA21_HOME=""
+JAVA21_MARKER="/opt/my-resources/bin/.java21_home"
+
+for _jvm_dir in /usr/lib/jvm/java-21-openjdk* /usr/lib/jvm/temurin-21* /usr/lib/jvm/jdk-21*; do
+    if [ -x "$_jvm_dir/bin/java" ]; then
+        JAVA21_HOME="$_jvm_dir"
+        echo "[+] Found existing Java 21 at $JAVA21_HOME"
+        break
+    fi
+done
+
+if [ -z "$JAVA21_HOME" ]; then
+    JDK_TARBALL=""
+    for _tb in /opt/my-resources/bin/OpenJDK21U-jdk_*.tar.gz; do
+        [ -f "$_tb" ] && { JDK_TARBALL="$_tb"; break; }
+    done
+    if [ -n "$JDK_TARBALL" ]; then
+        echo "[+] Java 21 not found — extracting from $JDK_TARBALL..."
+        JDK_INNER=$(tar -tzf "$JDK_TARBALL" 2>/dev/null | head -1 | cut -d/ -f1) || true
+        if [ -n "$JDK_INNER" ] && [ ! -d "/usr/lib/jvm/$JDK_INNER" ]; then
+            cp "$JDK_TARBALL" /usr/lib/jvm/
+            ( cd /usr/lib/jvm && tar -xzf "$(basename "$JDK_TARBALL")" && rm -f "$(basename "$JDK_TARBALL")" )
+        fi
+        if [ -d "/usr/lib/jvm/$JDK_INNER" ]; then
+            JAVA21_HOME="/usr/lib/jvm/$JDK_INNER"
+            update-alternatives --install /usr/bin/java java "$JAVA21_HOME/bin/java" 2 || true
+            echo "[+] Temurin JDK extracted → $JAVA21_HOME"
+        else
+            echo "[!] Failed to extract JDK from $JDK_TARBALL"
+        fi
+    else
+        echo "[!] Java 21 not available and no Temurin tarball found — Burp Pro will not work"
+        echo "    Ensure exegol-setup.sh has been run on the host to provision the JDK"
+    fi
+fi
+
+if [ -n "$JAVA21_HOME" ]; then
+    echo "$JAVA21_HOME" > "$JAVA21_MARKER"
+    echo "[+] Java 21 path recorded → $JAVA21_MARKER"
+fi
+
+# Deploy Burp prefs.xml (synced from host by burp-prefs-sync.service)
+BURP_PREFS_SRC="/opt/my-resources/bin/prefs.xml"
+BURP_PREFS_DST="/root/.java/.userPrefs/burp/prefs.xml"
+if [ -f "$BURP_PREFS_SRC" ] && [ -s "$BURP_PREFS_SRC" ]; then
+    mkdir -p /root/.java/.userPrefs/burp
+    cp "$BURP_PREFS_SRC" "$BURP_PREFS_DST"
+    chmod 600 "$BURP_PREFS_DST"
+    echo "[+] Burp prefs.xml deployed → $BURP_PREFS_DST"
+else
+    echo "[!] Burp prefs.xml not yet synced from host — activate Burp on the host first"
+    echo "    The host systemd unit (burp-prefs-sync) will sync it automatically after activation"
+fi
+
 cat > /etc/motd <<'MOTD'
 
   ┌──────────────────────────────────────────────────────────────────┐
   │  bloodstiller exegol container                                   │
   │  Native: jwt, kiterunner, arjun, kerbrute, impacket, netexec    │
   │  Added : mitmproxy2swagger, goclone                              │
+  │  Burp  : burp (launches Burp Suite Pro via Java 21)              │
   │  Lists : $APIWL (Hacking-APIs), $SECLISTS (seclists)             │
   │  Proxy : burpproxy / unproxy                                     │
   │  C#    : /opt/my-resources/bin/SharpCollection/NetFramework_4.7_x86 │
@@ -1233,8 +1320,10 @@ fi
 
 # =============================================================================
 # 13. BURP SUITE PRO BOOTSTRAP
-#     Downloads OpenJDK + generates the per-container helper script.
-#     The Burp installer itself must be downloaded manually from portswigger.
+#     Downloads OpenJDK, generates systemd units for automatic prefs.xml sync,
+#     and prepares the Burp installation directory. The Burp installer itself
+#     must be downloaded manually from portswigger. Per-container provisioning
+#     is handled automatically by load_user_setup.sh.
 # =============================================================================
 if is_done "burp_pro"; then
     skip_section "Burp Suite Pro Bootstrap" "🕷️"
@@ -1286,74 +1375,78 @@ else
             # Temurin tarballs extract to a path like jdk-21.0.x+y/.
             JDK_DIR=$(tar -tzf "$EXEGOL_RES/bin/$JDK_TARBALL" 2>/dev/null | head -1 | cut -d/ -f1) || true
             if [ -z "$JDK_DIR" ]; then
-                warn "Could not determine JDK directory name from tarball — skipping java-burp-setup.sh generation"
+                warn "Could not determine JDK directory name from tarball — skipping Burp Pro setup"
                 mark_done "burp_pro"
                 JDK_DIR=""
-            else
-                _record_version "temurin-jdk" "$JDK_DIR"
             fi
         fi
     fi
 
     if [ -n "${JDK_DIR:-}" ]; then
-        cat > "$EXEGOL_RES/bin/java-burp-setup.sh" <<EOF
-#!/usr/bin/env bash
-# =============================================================================
-#  java-burp-setup.sh — RUN MANUALLY INSIDE EACH NEW EXEGOL CONTAINER
-#  Generated by exegol-setup.sh on $(date -Iseconds)
-#  Source: https://blog.gregscharf.com/2025/07/23/burp-suite-pro-install-in-exegol/
-#
-#  Pre-reqs (done once on the HOST before any of this):
-#    - Burp Pro installed at /opt/my-resources/bin/BurpSuitePro/
-#    - prefs.xml copied to  /opt/my-resources/bin/prefs.xml
-# =============================================================================
-set -e
+        _record_version "temurin-jdk" "$JDK_DIR"
 
-JDK_TARBALL="${JDK_TARBALL}"
-JDK_DIR="${JDK_DIR}"
-MR=/opt/my-resources/bin
+        mkdir -p "$EXEGOL_RES/bin/BurpSuitePro"
+        ok "created $EXEGOL_RES/bin/BurpSuitePro (install target)"
 
-# 1. Stage the JDK
-if [ ! -d "/usr/lib/jvm/\$JDK_DIR" ]; then
-    cp "\$MR/\$JDK_TARBALL" /usr/lib/jvm/
-    ( cd /usr/lib/jvm && tar -xzf "\$JDK_TARBALL" && rm -f "\$JDK_TARBALL" )
-fi
+        # ── systemd user units for automatic prefs.xml synchronisation ────────
+        # The path unit watches the host's Burp preferences file and triggers
+        # the service when it changes. This covers both initial activation
+        # (file appears for the first time) and subsequent updates.
+        SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+        mkdir -p "$SYSTEMD_USER_DIR"
 
-# 2. Register with alternatives (priority 2 — higher than exegol's default)
-# (no sudo needed — exegol containers run as root)
-update-alternatives --install /usr/bin/java java "/usr/lib/jvm/\$JDK_DIR/bin/java" 2
+        cat > "$SYSTEMD_USER_DIR/burp-prefs-sync.path" <<'SYSD_PATH'
+[Unit]
+Description=Watch Burp Suite preferences for changes
 
-# 3. Interactive picker — choose the new JDK as default
-update-alternatives --config java
+[Path]
+PathChanged=%h/.java/.userPrefs/burp/prefs.xml
 
-# 4. Apply the activated Burp prefs
-mkdir -p /root/.java/.userPrefs/burp
-if [ -f "\$MR/prefs.xml" ]; then
-    cp "\$MR/prefs.xml" /root/.java/.userPrefs/burp/prefs.xml
-    echo "[+] Burp prefs.xml applied — activation carried over from host."
-else
-    echo "[!] \$MR/prefs.xml not found."
-    echo "    On the HOST: copy ~/.java/.userPrefs/burp/prefs.xml into ~/.exegol/my-resources/bin/"
-    echo "    then re-run this script."
-fi
+[Install]
+WantedBy=default.target
+SYSD_PATH
+        ok "burp-prefs-sync.path unit installed"
 
-cat <<'BANNER'
+        cat > "$SYSTEMD_USER_DIR/burp-prefs-sync.service" <<SYSD_SVC
+[Unit]
+Description=Sync Burp Suite preferences to Exegol my-resources
 
-  ┌──────────────────────────────────────────────────────────────────┐
-  │  Burp Pro ready. Launch with:                                    │
-  │    java -jar /opt/my-resources/bin/BurpSuitePro/burpsuite_pro.jar│
-  └──────────────────────────────────────────────────────────────────┘
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c '\\
+    SRC="\$HOME/.java/.userPrefs/burp/prefs.xml"; \\
+    DST="${EXEGOL_RES}/bin/prefs.xml"; \\
+    if [ ! -f "\$SRC" ]; then exit 0; fi; \\
+    SRC_SIZE=\$(stat -c %%s "\$SRC" 2>/dev/null || echo 0); \\
+    if [ "\$SRC_SIZE" -lt 100 ]; then \\
+        echo "burp-prefs-sync: source too small (\${SRC_SIZE}B) — skipping (possible partial write)"; \\
+        exit 0; \\
+    fi; \\
+    if ! grep -q "<map\\|<!DOCTYPE" "\$SRC" 2>/dev/null; then \\
+        echo "burp-prefs-sync: source does not look like a prefs.xml — skipping"; \\
+        exit 0; \\
+    fi; \\
+    SRC_HASH=\$(sha256sum "\$SRC" | cut -d" " -f1); \\
+    DST_HASH=""; \\
+    [ -f "\$DST" ] && DST_HASH=\$(sha256sum "\$DST" | cut -d" " -f1); \\
+    if [ "\$SRC_HASH" = "\$DST_HASH" ]; then \\
+        echo "burp-prefs-sync: unchanged — skipping"; \\
+        exit 0; \\
+    fi; \\
+    TMP="\$(mktemp "\${DST}.XXXXXX")"; \\
+    cp "\$SRC" "\$TMP" && chmod 600 "\$TMP" && mv "\$TMP" "\$DST"; \\
+    echo "burp-prefs-sync: synced (\$SRC_HASH)"'
+SYSD_SVC
+        ok "burp-prefs-sync.service unit installed"
 
-BANNER
-EOF
-        chmod +x "$EXEGOL_RES/bin/java-burp-setup.sh"
-        ok "java-burp-setup.sh generated (run manually inside each container)"
+        systemctl --user daemon-reload
+        systemctl --user enable --now burp-prefs-sync.path 2>/dev/null || \
+            warn "Could not enable burp-prefs-sync.path — enable manually: systemctl --user enable --now burp-prefs-sync.path"
+        ok "burp-prefs-sync.path enabled and watching"
 
-        if [ ! -d "$EXEGOL_RES/bin/BurpSuitePro" ]; then
-            warn "Burp Pro not yet installed in $EXEGOL_RES/bin/BurpSuitePro/"
-        fi
-        if [ ! -f "$EXEGOL_RES/bin/prefs.xml" ]; then
-            warn "prefs.xml not yet copied to $EXEGOL_RES/bin/prefs.xml"
+        if [ ! -d "$EXEGOL_RES/bin/BurpSuitePro/burpsuite.jar" ] && [ ! -f "$EXEGOL_RES/bin/BurpSuitePro/burpsuite.jar" ]; then
+            info "Burp Pro not yet installed — download the installer from https://portswigger.net/users/"
+            info "Install path: $EXEGOL_RES/bin/BurpSuitePro"
         fi
 
         mark_done "burp_pro"
@@ -2112,20 +2205,20 @@ printf "  ${CYAN}→${RESET}  ${DIM}Age key persists at ${RESET}${BOLD}~/.config
 printf "  ${CYAN}→${RESET}  ${DIM}Rotate SSH keys: ${RESET}${BOLD}SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt sops ~/.dotfiles/secrets/ssh_keys.yaml${RESET}\n"
 printf "  ${CYAN}→${RESET}  ${DIM}Re-run SSH deploy only: ${RESET}${BOLD}rm ~/.exegol_setup_checkpoints/ssh_secrets && ./exegol-setup.sh${RESET}\n"
 printf "\n"
-printf "  ${BOLD}${YELLOW}🕷️  Burp Suite Pro — finish these MANUAL steps on the host${RESET}\n"
-printf "  ${DIM}The JDK tarball and helper script are already in place. You still need:${RESET}\n"
+printf "  ${BOLD}${YELLOW}🕷️  Burp Suite Pro — one-time host setup${RESET}\n"
+printf "  ${DIM}The JDK and automatic prefs sync are already in place. You still need:${RESET}\n"
 printf "\n"
 printf "  ${CYAN}1.${RESET}  Download the Burp Pro Linux installer from ${BOLD}https://portswigger.net/users/${RESET}\n"
 printf "      ${DIM}(login required — license is bound to your account)${RESET}\n"
 printf "  ${CYAN}2.${RESET}  ${BOLD}cd ~/.exegol/my-resources/bin/ && bash burpsuite_pro_linux_*.sh${RESET}\n"
 printf "      ${DIM}Install path: ${RESET}${BOLD}~/.exegol/my-resources/bin/BurpSuitePro${RESET}\n"
 printf "  ${CYAN}3.${RESET}  Launch Burp on the host once, paste your license key, complete activation\n"
-printf "      ${DIM}(burns ONE activation — propagates to all containers via prefs.xml)${RESET}\n"
-printf "  ${CYAN}4.${RESET}  ${BOLD}cp ~/.java/.userPrefs/burp/prefs.xml ~/.exegol/my-resources/bin/${RESET}\n"
+printf "      ${DIM}prefs.xml syncs automatically via systemd (burp-prefs-sync.path)${RESET}\n"
 printf "\n"
-printf "  ${DIM}Then, INSIDE each new container (run ONCE per container):${RESET}\n"
-printf "  ${CYAN}→${RESET}  ${BOLD}/opt/my-resources/bin/java-burp-setup.sh${RESET}\n"
+printf "  ${DIM}Inside containers — no manual setup needed:${RESET}\n"
 printf "  ${CYAN}→${RESET}  ${DIM}Launch Burp:${RESET} ${BOLD}burp${RESET}\n"
+printf "  ${CYAN}→${RESET}  ${DIM}Java 21 and prefs are provisioned automatically by load_user_setup.sh${RESET}\n"
+printf "  ${CYAN}→${RESET}  ${DIM}Check sync status:${RESET} ${BOLD}systemctl --user status burp-prefs-sync.path${RESET}\n"
 printf "\n"
 printf "  ${BOLD}${YELLOW}⚠  VPN configs${RESET}\n"
 printf "  ${CYAN}→${RESET}  Pass .ovpn per-engagement: ${BOLD}exegol start <name> full --vpn <path>${RESET}\n"
@@ -2181,19 +2274,19 @@ Age key persists at ~/.config/sops/age/keys.txt (chmod 600)
 Rotate SSH keys: SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt sops ~/.dotfiles/secrets/ssh_keys.yaml
 Re-run SSH deploy only: ./exegol-setup.sh --force --only=ssh_secrets
 
-## Burp Suite Pro — finish these MANUAL steps on the host
-The JDK tarball and helper script are already in place. You still need:
+## Burp Suite Pro — one-time host setup
+The JDK and automatic prefs sync are already in place. You still need:
 1. Download the Burp Pro Linux installer from https://portswigger.net/users/
    (login required — license is bound to your account)
 2. cd ~/.exegol/my-resources/bin/ && bash burpsuite_pro_linux_*.sh
    Install path: ~/.exegol/my-resources/bin/BurpSuitePro
 3. Launch Burp on the host once, paste your license key, complete activation
-   (burns ONE activation — propagates to all containers via prefs.xml)
-4. cp ~/.java/.userPrefs/burp/prefs.xml ~/.exegol/my-resources/bin/
+   prefs.xml syncs automatically via systemd (burp-prefs-sync.path)
 
-Then, INSIDE each new container (run ONCE per container):
-  /opt/my-resources/bin/java-burp-setup.sh
+Inside containers — no manual setup needed:
   Launch Burp: burp
+  Java 21 and prefs are provisioned automatically by load_user_setup.sh
+  Check sync status: systemctl --user status burp-prefs-sync.path
 
 ## VPN configs
 Pass .ovpn per-engagement: exegol start <name> full --vpn <path>
