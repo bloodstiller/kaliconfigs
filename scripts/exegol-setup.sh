@@ -916,9 +916,12 @@ if is_done "myresources_configs"; then
 else
     section "Container Configs → my-resources" "⚙️"
 
-    if [ -f "$DF_TMUX" ]; then
+    if [ -f "$DOTFILES_DIR/Tmux/.tmux-container.conf" ]; then
+        cp "$DOTFILES_DIR/Tmux/.tmux-container.conf" "$EXEGOL_RES/setup/tmux/tmux.conf"
+        ok "tmux-container.conf  →  my-resources/setup/tmux/tmux.conf"
+    elif [ -f "$DF_TMUX" ]; then
         cp "$DF_TMUX" "$EXEGOL_RES/setup/tmux/tmux.conf"
-        ok "tmux.conf  →  my-resources/setup/tmux/tmux.conf"
+        ok "tmux.conf  →  my-resources/setup/tmux/tmux.conf (fallback — no container variant found)"
     else
         warn "no tmux.conf in dotfiles — skipping"
     fi
@@ -1068,6 +1071,7 @@ else
 # Exegol full/web/ad images already include most things. Add lines below
 # only for tools NOT shipped in your chosen image.
 eza
+xclip
 EOF
     ok "apt/packages.list seeded (empty by default)"
 
@@ -1172,6 +1176,20 @@ if [ -d /opt/my-resources/setup/nvim ]; then
     echo "[+] Linked nvim config → /root/.config/nvim"
 else
     echo "[!] /opt/my-resources/setup/nvim not found — run host setup first"
+fi
+
+# TPM — clone and install plugins non-interactively so tmux-yank (copy-paste),
+# vim-tmux-navigator, and other plugins work from the first tmux session.
+if [ ! -d /root/.tmux/plugins/tpm ]; then
+    echo "[+] Installing tmux plugin manager..."
+    git clone --depth 1 https://github.com/tmux-plugins/tpm /root/.tmux/plugins/tpm || true
+fi
+if [ -x /root/.tmux/plugins/tpm/bin/install_plugins ]; then
+    echo "[+] Installing tmux plugins headlessly..."
+    /root/.tmux/plugins/tpm/bin/install_plugins || true
+    echo "[+] TPM plugins installed"
+else
+    echo "[!] TPM not available — tmux will use inline clipboard fallbacks"
 fi
 
 # Install goclone (website cloner) via Go. Exegol full image ships Go.
